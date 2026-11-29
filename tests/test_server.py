@@ -16,7 +16,9 @@ import importlib.util
 import inspect
 import json
 import os
+import subprocess
 import sys
+from unittest.mock import patch
 
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
@@ -172,7 +174,7 @@ async def test_every_chrome_devtools_tool_is_present():
     names = await tool_names()
     missing = [n for n in CHROME_TOOLS if n not in names]
     assert not missing, f"missing chrome-devtools-mcp tools: {missing}"
-    assert len(names) == 35, names
+    assert len(names) == 37, names
 
 
 async def test_tool_schemas_expose_page_id_and_uid():
@@ -187,6 +189,10 @@ async def test_tool_schemas_expose_page_id_and_uid():
     navigate = schema(tools["navigate_page"])["properties"]["type"]
     assert navigate["enum"] == ["url", "back", "forward", "reload"]
     assert schema(tools["list_pages"])["properties"] == {}
+    assert schema(tools["list_profiles"])["properties"] == {}
+    assert set(schema(tools["move_tab_to_profile"])["required"]) == {
+        "sourceProfile", "destinationProfile", "url",
+    }
 
 
 async def test_list_pages_returns_page_ids():
@@ -274,7 +280,66 @@ async def test_unavailable_tools_explain_themselves():
 async def test_extras_are_the_only_ones_beyond_chrome():
     names = set(await tool_names())
     extras = names - set(CHROME_TOOLS)
-    assert extras == {"dia_status", "dia_detach", "dia_cdp"}, extras
+    assert extras == {"dia_status", "dia_detach", "dia_cdp", "list_profiles", "move_tab_to_profile"}, extras
+
+
+async def test_profile_tools_require_opt_in():
+    with patch.dict(os.environ, {"DIA_ENABLE_PROFILE_TOOLS": "0"}), patch.object(server.subprocess, "run") as run:
+        result = await call("list_profiles")
+        run.assert_not_called()
+    assert isinstance(result, ToolError)
+    assert "DIA_ENABLE_PROFILE_TOOLS=1" in str(result)
+
+
+async def test_profile_tools_use_native_transport_and_pass_literal_arguments():
+    source = "Design \"work\"\nβ"
+    destination = "Archived 🗂"
+    url = "https://example.test/path?q='quoted'&arg=$(example)#Anchor"
+    replies = [
+        subprocess.CompletedProcess([], 0, json.dumps({"profiles": [source, destination]})),
+        subprocess.CompletedProcess([], 0, '{"moved":true}'),
+    ]
+    with (patch.dict(os.environ, {"DIA_ENABLE_PROFILE_TOOLS": "1"}),
+          patch.object(server.sys, "platform", "darwin"),
+          patch.object(server.subprocess, "run", side_effect=replies) as run,
+          patch.object(server, "_call", side_effect=AssertionError("extension transport called"))):
+        listed = await call("list_profiles")
+        moved = await call("move_tab_to_profile", {
+            "sourceProfile": source, "destinationProfile": destination, "url": url,
+        })
+
+    assert json.loads(text_of(listed)) == {"profiles": [source, destination]}
+    assert json.loads(text_of(moved)) == {
+        "moved": True, "sourceProfile": source, "destinationProfile": destination,
+    }
+    prefix = ["/usr/bin/osascript", "-l", "JavaScript", os.path.join(ROOT, "tools", "dia_profiles.js")]
+    assert run.call_args_list[0].args[0] == [*prefix, "list"]
+    assert run.call_args_list[1].args[0] == [*prefix, "move", source, destination, url]
+    assert run.call_args_list[1].kwargs.get("shell", False) is False
+
+
+async def test_profile_move_errors_are_sanitized_and_never_retried():
+    url = "https://example.test/?secret=token"
+    args = {"sourceProfile": "Source", "destinationProfile": "Destination", "url": url}
+    failures = [
+        (subprocess.CompletedProcess([], 0, '{"error":"source_profile"}'), "match exactly one profile"),
+        (subprocess.CompletedProcess([], 0, '{"error":"tab_ambiguous"}'), "Multiple tabs"),
+        (subprocess.CompletedProcess([], 0, '{"error":"destination_has_tab"}'), "already contains"),
+        (subprocess.CompletedProcess([], 0, '{"error":"move_unverified"}'), "did not confirm"),
+        (subprocess.CompletedProcess([], 0, '{"error":"permission_denied"}'), "Automation"),
+        (subprocess.CompletedProcess([], 0, json.dumps({"error": url})), "failed"),
+        (subprocess.CompletedProcess([], 1, "", url), "failed"),
+        (subprocess.TimeoutExpired([url], 1), "failed"),
+    ]
+    with (patch.dict(os.environ, {"DIA_ENABLE_PROFILE_TOOLS": "1"}),
+          patch.object(server.sys, "platform", "darwin")):
+        for reply, message in failures:
+            with patch.object(server.subprocess, "run", side_effect=[reply]) as run:
+                result = await call("move_tab_to_profile", args)
+                run.assert_called_once()
+                assert run.call_args.kwargs["stderr"] == subprocess.DEVNULL
+            assert isinstance(result, ToolError)
+            assert message in str(result) and url not in str(result), str(result)
 
 
 # ------------------------------------------------------------------ live tests
