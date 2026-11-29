@@ -99,7 +99,7 @@ It prints one line per check and ends with `18/18 checks passed`.
 Four ways to prove it works, cheapest first. None of them need Chrome.
 
 ```bash
-python3 tests/test_server.py          # 15 tests, no extra dependencies
+python3 tests/test_server.py          # offline tests, no extra dependencies
 python3 tests/test_server.py --live   # the same, plus two calls into the running browser
 python3 tools/parity_test.py          # 20 checks across the chrome-devtools-mcp surface
 python3 tools/selftest.py             # 18 checks of the bridge itself
@@ -205,6 +205,22 @@ written for that server work here unchanged. Pages are addressed by `pageId` and
 | `dia_status` | Attachment state, buffered traffic, page map |
 | `dia_detach` | Disconnect and clear the debug banner |
 | `dia_cdp` | Raw CDP command escape hatch |
+| `list_profiles` | List profiles in the first Dia window, in display order |
+| `move_tab_to_profile` | Move an existing tab to another profile by exact URL |
+
+### Optional profile tools
+
+Set `DIA_ENABLE_PROFILE_TOOLS=1` in the MCP server environment (for example, in the
+`env` section of a client that supports it). These two tools use the Apple Events interface
+available in Dia 1.58.2 and require a running Dia instance with an open window.
+macOS may ask to let your MCP host control Dia on first use. You can manage this permission
+in System Settings → Privacy & Security → Automation.
+
+Call `list_profiles` for profile names, then pass `sourceProfile`, `destinationProfile`, and
+the full `url` to `move_tab_to_profile`. Each name must match exactly one profile in the first
+Dia window. The URL must match exactly one source tab and be absent from the destination.
+The tool verifies the URL has moved before reporting success. Both tools send Apple Events
+directly to the running Dia process and preserve the focused app and active profile.
 
 ## dia mcp vs Chrome DevTools MCP
 
@@ -290,6 +306,7 @@ it was loaded.
 |---|---|
 | `extension/` | The Dia extension. Drives one tab at a time through `chrome.debugger` |
 | `tools/bridge.py` | Local bridge, also usable from a terminal as `cmd`, `eval`, `shot` |
+| `tools/dia_profiles.js` | Native Apple Events transport for the optional profile tools |
 | `mcp_server.py` | FastMCP server your agent connects to; starts the bridge if needed |
 | `requirements.txt` | The one Python dependency: `fastmcp` |
 | `tools/selftest.py` | 18 live checks against your own browser |

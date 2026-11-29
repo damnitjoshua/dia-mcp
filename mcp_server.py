@@ -16,6 +16,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from typing import Any, Literal
@@ -27,6 +28,20 @@ from fastmcp.utilities.types import Image
 BRIDGE = os.environ.get("DIA_BRIDGE_URL", "http://127.0.0.1:9777")
 CALL_TIMEOUT = float(os.environ.get("DIA_CALL_TIMEOUT", "60"))
 HERE = os.path.dirname(os.path.abspath(__file__))
+PROFILE_ERRORS = {
+    "invalid_arguments": "Source profile, destination profile, and URL must be nonempty.",
+    "same_profile": "Source and destination profiles must differ.",
+    "dia_not_running": "Exactly one running Dia instance is required.",
+    "no_window": "Open a Dia window before using profile tools.",
+    "permission_denied": "Allow your MCP host to control Dia in macOS Privacy & Security > Automation.",
+    "source_profile": "The source profile name must match exactly one profile. Call list_profiles.",
+    "destination_profile": "The destination profile name must match exactly one profile. Call list_profiles.",
+    "tab_missing": "No tab in the source profile has that exact URL.",
+    "tab_ambiguous": "Multiple tabs in the source profile have that exact URL.",
+    "destination_has_tab": "The destination profile already contains a tab with that exact URL.",
+    "selection_changed": "The profile or tab changed before the move. Check the selection and try again.",
+    "move_unverified": "Dia did not confirm the move. Check both profiles before trying again.",
+}
 
 mcp = FastMCP(
     name="dia-mcp",
@@ -46,6 +61,7 @@ _uids: dict[str, int] = {}           # "page:uid" -> backendNodeId
 _net_ids: dict[int, list[str]] = {}  # pageId -> [requestId]
 _console_ids: dict[int, list[dict]] = {}
 _bridge_spawn: dict[str, bool] = {"tried": False}
+_profile_lock = threading.Lock()
 
 
 # --------------------------------------------------------------------------
@@ -149,6 +165,42 @@ def _call(cmd: dict[str, Any], timeout: float | None = None) -> Any:
             )
         raise ToolError(error)
     return res.get("result")
+
+
+def _profile_request(operation: str, *args: str) -> dict[str, Any]:
+    if os.environ.get("DIA_ENABLE_PROFILE_TOOLS") != "1":
+        raise ToolError("Set DIA_ENABLE_PROFILE_TOOLS=1 in the MCP server environment to enable profile tools.")
+    if sys.platform != "darwin":
+        raise ToolError("Dia profile tools require macOS.")
+    if any(not arg or "\x00" in arg for arg in args):
+        raise ToolError("Profile names and URLs must be nonempty and cannot contain NUL characters.")
+
+    script = os.path.join(HERE, "tools", "dia_profiles.js")
+    failure = "Dia's native profile command failed."
+    if operation == "move":
+        failure += " Check both profiles before trying again."
+    try:
+        # Keep profile selection, mutation, and verification together across MCP calls.
+        with _profile_lock:
+            result = subprocess.run(
+                ["/usr/bin/osascript", "-l", "JavaScript", script, operation, *args],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                encoding="utf-8",
+                timeout=CALL_TIMEOUT,
+                check=False,
+            )
+        if result.returncode != 0:
+            raise ToolError(failure)
+        payload = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        raise ToolError(failure) from None
+    if not isinstance(payload, dict):
+        raise ToolError(failure)
+    if "error" in payload:
+        error = payload["error"]
+        raise ToolError(PROFILE_ERRORS.get(error, failure) if isinstance(error, str) else failure)
+    return payload
 
 
 def _cdp(method: str, params: dict[str, Any] | None = None, timeout: float | None = None) -> dict[str, Any]:
@@ -1093,6 +1145,33 @@ def take_heapsnapshot(pageId: int | None = None, filePath: str = "") -> str:
 # --------------------------------------------------------------------------
 # extras beyond the chrome-devtools-mcp surface
 # --------------------------------------------------------------------------
+@mcp.tool
+def list_profiles() -> dict[str, list[str]]:
+    """List Dia profile names in the first window, without focusing Dia. Requires native profile tools."""
+    profiles = _profile_request("list").get("profiles")
+    if not isinstance(profiles, list) or any(not isinstance(name, str) for name in profiles):
+        raise ToolError("Dia did not return a profile list.")
+    return {"profiles": profiles}
+
+
+@mcp.tool
+def move_tab_to_profile(sourceProfile: str, destinationProfile: str, url: str) -> dict[str, Any]:
+    """Move one existing tab between Dia profiles without focusing either profile.
+
+    Requires native profile tools. Each name must identify one profile in the first
+    Dia window. The URL must match one source tab and be absent from the destination.
+
+    Args:
+        sourceProfile: Exact source profile name from list_profiles.
+        destinationProfile: Exact destination profile name from list_profiles.
+        url: Full, exact URL of the tab to move.
+    """
+    result = _profile_request("move", sourceProfile, destinationProfile, url)
+    if result.get("moved") is not True:
+        raise ToolError(PROFILE_ERRORS["move_unverified"])
+    return {"moved": True, "sourceProfile": sourceProfile, "destinationProfile": destinationProfile}
+
+
 @mcp.tool
 def dia_status() -> dict[str, Any]:
     """Diagnostics: attachment state, buffered traffic, page id map.
